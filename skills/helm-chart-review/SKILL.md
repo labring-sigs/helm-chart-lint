@@ -1,0 +1,42 @@
+---
+name: helm-chart-review
+description: Review Helm charts against the Sealos Pro Helm chart style guide and bundled helm-chart-lint checker. Use when Codex is asked to inspect, validate, audit, or fix Helm chart structure, Chart.yaml metadata, values files, templates, install scripts, helm_default_values integration, hard-coded namespaces, unsafe privileges, or secret handling in a repository.
+---
+
+# Helm Chart Review
+
+## Workflow
+
+Use this skill to combine deterministic checker output with engineering review. Run the checker first, then inspect the most important findings directly in the target repository.
+
+1. Identify the target repository or chart directory.
+2. Run the bundled checker:
+
+```bash
+python3 <skill-dir>/scripts/check-helm-charts.py check --root <repo> --ruleset <helm-chart-lint>/rulesets/sealos-pro.yaml
+```
+
+3. If `helm` is unavailable or dependencies make rendering too noisy, rerun with `--no-helm` and clearly report that Helm rendering was skipped.
+4. Read `references/sealos-pro-helm-guidelines.md` when the target is Sealos Pro or follows the Sealos install package pattern.
+5. Inspect files behind high-signal findings before recommending fixes.
+6. Report findings in this order: errors, security warnings, maintainability warnings, then suggested next checks.
+
+## Checker Use
+
+Prefer the bundled script over ad hoc grep. Useful command variants:
+
+```bash
+python3 <skill-dir>/scripts/check-helm-charts.py check --root <repo> --ruleset <ruleset>
+python3 <skill-dir>/scripts/check-helm-charts.py check --root <repo> --ruleset <ruleset> --no-helm
+python3 <skill-dir>/scripts/check-helm-charts.py check --root <repo> --ruleset <ruleset> --format json
+```
+
+Use `--strict-warnings` only when the user wants CI-style enforcement. Legacy repositories may intentionally have warnings while they migrate.
+
+## Review Guidance
+
+- Do not treat every vendored chart warning as a required rewrite. Prefer preserving upstream and documenting local exceptions.
+- Treat first-party chart errors as actionable unless the ruleset classification is wrong.
+- Verify that every `helm_default_values` source file exists and is copied by the install package flow.
+- Prioritize hard-coded namespaces, scalar image values, committed secret material, install-time template mutation, missing helpers, and broad privileges.
+- When proposing fixes, reference concrete files and keep the fix scoped to chart maintainability.

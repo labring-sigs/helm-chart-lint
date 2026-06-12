@@ -1,0 +1,36 @@
+# Ruleset for Sealos Pro style Helm chart checks.
+#
+# The MVP parser intentionally supports only simple YAML lists and strings.
+# Keep patterns quoted and one item per line.
+
+strictCharts:
+  - "sealos-oss/*/charts/*"
+  - "sealos-minio/*/charts/*"
+  - "sealos-offline/*/charts/*"
+  - "sealos-dnsmasq-ds/*/charts/*"
+
+vendoredCharts:
+  - "cilium/**/charts/*"
+  - "higress/**/charts/*"
+  - "openebs/**/charts/*"
+  - "gpu-operator/**/charts/*"
+  - "victoria-metrics-k8s-stack/**/charts/*"
+  - "vlogs/**/charts/*"
+  - "elastic-operator/**/charts/*"
+  - "rabbitmq-operator/**/charts/*"
+  - "kubeblocks/**/kb-charts/*"
+  - "kubeblocks-*/**/charts/*"
+
+allowedHardcodedNamespaces:
+  - "kube-system"
+  - "sealos-system"
+  - "cert-manager"
+  - "higress-system"
+
+installScriptNames:
+  - "install.sh"
+  - "entrypoint.sh"
+  - "install-cloud.sh"
+  - "install-network.sh"
+  - "cert.sh"
+  - "payment.sh"
