@@ -1,4 +1,4 @@
 interface:
   display_name: "Helm Chart Review"
-  short_description: "Review Helm charts against Sealos-style rules"
-  default_prompt: "Use $helm-chart-review to check this repository Helm charts and summarize required fixes."
+  short_description: "Review Helm charts with optional rulesets"
+  default_prompt: "Use $helm-chart-review to check this repository's Helm charts and summarize required fixes."

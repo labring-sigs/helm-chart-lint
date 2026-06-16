@@ -39,6 +39,12 @@ class Ruleset:
     vendored_charts: list[str]
     allowed_hardcoded_namespaces: set[str]
     install_script_names: set[str]
+    enabled_rules: set[str]
+    hardcoded_namespace_severity: str
+    scalar_image_severity: str
+
+    def enabled(self, rule: str) -> bool:
+        return rule in self.enabled_rules
 
 
 @dataclasses.dataclass
@@ -100,14 +106,15 @@ def check(args: argparse.Namespace) -> int:
 
     for chart in charts:
         findings.extend(check_chart_metadata(chart))
-        findings.extend(check_chart_files(chart))
-        findings.extend(check_chart_helpers(chart))
+        findings.extend(check_chart_files(chart, ruleset))
+        findings.extend(check_chart_helpers(chart, ruleset))
         findings.extend(check_chart_templates(chart, ruleset))
-        findings.extend(check_chart_values_integration(chart, calls_by_source))
+        findings.extend(check_chart_values_integration(chart, ruleset, calls_by_source))
         if helm_path and not args.no_helm:
             findings.extend(run_helm_checks(chart, helm_path))
 
-    findings.extend(check_helm_default_values_calls(root, helm_calls))
+    if ruleset.enabled("helmDefaultValues"):
+        findings.extend(check_helm_default_values_calls(root, helm_calls))
 
     emit_findings(findings, root, args.format)
 
@@ -120,10 +127,13 @@ def check(args: argparse.Namespace) -> int:
 
 def default_ruleset() -> Ruleset:
     return Ruleset(
-        strict_charts=["**/charts/*"],
+        strict_charts=[],
         vendored_charts=[],
-        allowed_hardcoded_namespaces={"kube-system", "sealos-system"},
-        install_script_names={"install.sh", "entrypoint.sh"},
+        allowed_hardcoded_namespaces={"kube-system"},
+        install_script_names=set(),
+        enabled_rules=set(),
+        hardcoded_namespace_severity="WARN",
+        scalar_image_severity="WARN",
     )
 
 
@@ -136,27 +146,54 @@ def load_ruleset(path: Path) -> Ruleset:
         vendored_charts=list(data.get("vendoredCharts", [])),
         allowed_hardcoded_namespaces=set(data.get("allowedHardcodedNamespaces", [])),
         install_script_names=set(data.get("installScriptNames", [])),
+        enabled_rules=set(data.get("enabledRules", [])),
+        hardcoded_namespace_severity=normalize_severity(str(data.get("hardcodedNamespaceSeverity", "WARN"))),
+        scalar_image_severity=normalize_severity(str(data.get("scalarImageSeverity", "WARN"))),
     )
 
 
-def parse_simple_yaml(text: str) -> dict[str, list[str]]:
-    result: dict[str, list[str]] = {}
+def parse_simple_yaml(text: str) -> dict[str, object]:
+    result: dict[str, object] = {}
     current_key: str | None = None
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
-        if not line.startswith(" ") and line.endswith(":"):
-            current_key = line[:-1].strip()
-            result[current_key] = []
+        if not line.startswith(" ") and ":" in line:
+            key, value = line.split(":", 1)
+            current_key = key.strip()
+            value = value.strip()
+            if not value:
+                result[current_key] = []
+            else:
+                result[current_key] = parse_yaml_scalar(value)
+                current_key = None
             continue
         if current_key and line.strip().startswith("- "):
             value = line.strip()[2:].strip()
-            value = value.strip("\"'")
-            result[current_key].append(value)
+            if not isinstance(result[current_key], list):
+                raise SystemExit(f"unsupported ruleset YAML list under scalar: {raw_line}")
+            result[current_key].append(str(parse_yaml_scalar(value)))
             continue
         raise SystemExit(f"unsupported ruleset YAML line: {raw_line}")
     return result
+
+
+def parse_yaml_scalar(value: str) -> object:
+    value = value.strip().strip("\"'")
+    lowered = value.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return value
+
+
+def normalize_severity(value: str) -> str:
+    normalized = value.strip().upper()
+    if normalized not in SEVERITY_ORDER:
+        raise SystemExit(f"unsupported severity in ruleset: {value}")
+    return normalized
 
 
 def discover_charts(root: Path, ruleset: Ruleset) -> list[Chart]:
@@ -210,7 +247,7 @@ def check_chart_metadata(chart: Chart) -> list[Finding]:
     return findings
 
 
-def check_chart_files(chart: Chart) -> list[Finding]:
+def check_chart_files(chart: Chart, ruleset: Ruleset) -> list[Finding]:
     findings: list[Finding] = []
     if not (chart.path / "values.yaml").is_file():
         severity = "WARN" if chart.vendored else "ERROR"
@@ -218,18 +255,19 @@ def check_chart_files(chart: Chart) -> list[Finding]:
     if not chart.strict:
         return findings
 
-    override = chart.path / f"{chart.name}-values.yaml"
-    fallback_override = chart.path / f"{chart.path.name}-values.yaml"
-    if not override.is_file() and not fallback_override.is_file():
-        findings.append(Finding("ERROR", "SEALOS_VALUES_MISSING", chart.path, "first-party chart should include <chart>-values.yaml"))
-    if not (chart.path / "templates" / "_helpers.tpl").is_file():
+    if ruleset.enabled("sealosPackageValues"):
+        override = chart.path / f"{chart.name}-values.yaml"
+        fallback_override = chart.path / f"{chart.path.name}-values.yaml"
+        if not override.is_file() and not fallback_override.is_file():
+            findings.append(Finding("ERROR", "SEALOS_VALUES_MISSING", chart.path, "first-party chart should include <chart>-values.yaml"))
+    if ruleset.enabled("strictHelpers") and not (chart.path / "templates" / "_helpers.tpl").is_file():
         findings.append(Finding("ERROR", "HELPERS_MISSING", chart.path, "first-party chart should include templates/_helpers.tpl"))
-    if not (chart.path / "values.schema.json").is_file():
+    if ruleset.enabled("valuesSchema") and not (chart.path / "values.schema.json").is_file():
         findings.append(Finding("WARN", "SCHEMA_MISSING", chart.path, "first-party chart should include values.schema.json"))
     return findings
 
 
-def check_chart_helpers(chart: Chart) -> list[Finding]:
+def check_chart_helpers(chart: Chart, ruleset: Ruleset) -> list[Finding]:
     helpers = chart.path / "templates" / "_helpers.tpl"
     if not helpers.is_file():
         return []
@@ -238,18 +276,20 @@ def check_chart_helpers(chart: Chart) -> list[Finding]:
     text = helpers.read_text(encoding="utf-8", errors="replace")
     helper_prefixes = [chart.name, chart.path.name]
     required_suffixes = ["name", "fullname", "chart", "selectorLabels", "labels"]
-    if chart.strict:
+    if chart.strict and ruleset.enabled("strictHelpers"):
         for suffix in required_suffixes:
             if not any(f'define "{prefix}.{suffix}"' in text for prefix in helper_prefixes):
                 findings.append(Finding("ERROR", "HELPER_MISSING", helpers, f"missing helper definition for *.{suffix}"))
     if "app.kubernetes.io/name" not in text or "app.kubernetes.io/instance" not in text:
-        severity = "WARN" if chart.vendored else "ERROR"
+        severity = "WARN"
+        if chart.strict and ruleset.enabled("strictHelpers") and not chart.vendored:
+            severity = "ERROR"
         findings.append(Finding(severity, "STANDARD_LABELS_MISSING", helpers, "helpers should define standard app.kubernetes.io labels"))
     return findings
 
 
-def check_chart_values_integration(chart: Chart, calls_by_source: set[str]) -> list[Finding]:
-    if not chart.strict:
+def check_chart_values_integration(chart: Chart, ruleset: Ruleset, calls_by_source: set[str]) -> list[Finding]:
+    if not chart.strict or not ruleset.enabled("sealosPackageValues"):
         return []
     findings: list[Finding] = []
     for values_file in chart.path.glob("*-values.y*ml"):
@@ -304,11 +344,11 @@ def check_template_text(chart: Chart, path: Path, text: str, ruleset: Ruleset) -
         if namespace_match:
             namespace = namespace_match.group(1)
             if namespace not in ruleset.allowed_hardcoded_namespaces:
-                severity = "WARN" if chart.vendored else "ERROR"
+                severity = "WARN" if chart.vendored else ruleset.hardcoded_namespace_severity
                 findings.append(Finding(severity, "HARDCODED_NAMESPACE", path, f"avoid hard-coded namespace '{namespace}' in chart templates", idx))
         if re.search(r"capabilities:\s*$", stripped):
             continue
-        if re.search(r"-\s*ALL\s*$", stripped) and nearby_contains(lines, idx, "capabilities", window=5):
+        if is_capability_add_all(lines, idx):
             findings.append(Finding("WARN", "BROAD_CAPABILITIES", path, "avoid adding Linux capability ALL by default", idx))
         if re.match(r"privileged:\s*true\b", stripped):
             findings.append(Finding("WARN", "PRIVILEGED_TRUE", path, "privileged: true must be gated and documented", idx))
@@ -317,7 +357,7 @@ def check_template_text(chart: Chart, path: Path, text: str, ruleset: Ruleset) -
         if re.match(r"path:\s*/", stripped) and nearby_contains(lines, idx, "hostPath", window=4):
             findings.append(Finding("WARN", "HOST_PATH", path, "hostPath usage must be gated and documented", idx))
         if re.search(r"image:\s*{{\s*\.Values\.image\s*}}", stripped):
-            severity = "WARN" if chart.vendored else "ERROR"
+            severity = "WARN" if chart.vendored else ruleset.scalar_image_severity
             findings.append(Finding(severity, "SCALAR_IMAGE_VALUE", path, "prefer structured image values over .Values.image scalar", idx))
         if looks_like_secret_line(stripped):
             findings.append(Finding("WARN", "POSSIBLE_SECRET", path, "possible secret material committed in chart file", idx))
@@ -326,15 +366,16 @@ def check_template_text(chart: Chart, path: Path, text: str, ruleset: Ruleset) -
 
 def check_values_text(chart: Chart, path: Path, text: str) -> list[Finding]:
     findings: list[Finding] = []
-    for idx, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if re.search(r"-\s*ALL\s*$", stripped) and nearby_contains(text.splitlines(), idx, "capabilities", window=5):
+        if is_capability_add_all(lines, idx):
             findings.append(Finding("WARN", "BROAD_CAPABILITIES", path, "avoid adding Linux capability ALL by default", idx))
         if re.match(r"privileged:\s*true\b", stripped):
             findings.append(Finding("WARN", "PRIVILEGED_TRUE", path, "privileged: true must be gated and documented", idx))
         if re.match(r"hostNetwork:\s*true\b", stripped):
             findings.append(Finding("WARN", "HOST_NETWORK_TRUE", path, "hostNetwork: true must be gated and documented", idx))
-        if re.match(r"path:\s*/", stripped) and nearby_contains(text.splitlines(), idx, "hostPath", window=4):
+        if re.match(r"path:\s*/", stripped) and nearby_contains(lines, idx, "hostPath", window=4):
             findings.append(Finding("WARN", "HOST_PATH", path, "hostPath usage must be gated and documented", idx))
         if looks_like_secret_line(stripped):
             findings.append(Finding("WARN", "POSSIBLE_SECRET", path, "possible secret material committed in chart file", idx))
@@ -345,6 +386,33 @@ def nearby_contains(lines: list[str], one_based_line: int, needle: str, window: 
     start = max(0, one_based_line - 1 - window)
     end = min(len(lines), one_based_line - 1 + window + 1)
     return any(needle in line for line in lines[start:end])
+
+
+def is_capability_add_all(lines: list[str], one_based_line: int) -> bool:
+    line = lines[one_based_line - 1]
+    if not re.search(r"-\s*ALL\s*$", line.strip()):
+        return False
+    current_indent = leading_spaces(line)
+    saw_add = False
+    for prev in reversed(lines[max(0, one_based_line - 10) : one_based_line - 1]):
+        stripped = prev.strip()
+        if not stripped:
+            continue
+        indent = leading_spaces(prev)
+        if stripped.startswith("drop:"):
+            return False
+        if stripped.startswith("add:"):
+            saw_add = True
+            continue
+        if saw_add and stripped.startswith("capabilities:"):
+            return True
+        if saw_add and indent < current_indent and re.match(r"[A-Za-z0-9_-]+:", stripped):
+            return False
+    return False
+
+
+def leading_spaces(value: str) -> int:
+    return len(value) - len(value.lstrip(" "))
 
 
 def looks_like_secret_line(line: str) -> bool:
@@ -362,11 +430,11 @@ def collect_helm_default_values_calls(root: Path, ruleset: Ruleset, findings: li
     for script in sorted(root.rglob("*.sh")):
         if should_skip_path(script):
             continue
-        if script.name not in ruleset.install_script_names and "install" not in script.name and "entrypoint" not in script.name:
+        if not is_install_script(script, ruleset):
             continue
         text = script.read_text(encoding="utf-8", errors="replace")
         if "helm upgrade" in text or "helm_default_values" in text:
-            findings.extend(check_install_script_basics(script, text))
+            findings.extend(check_install_script_basics(script, text, ruleset))
         for line_no, line in enumerate(text.splitlines(), start=1):
             call = parse_helm_default_values_line(line, script, line_no)
             if call:
@@ -374,13 +442,21 @@ def collect_helm_default_values_calls(root: Path, ruleset: Ruleset, findings: li
     return calls
 
 
-def check_install_script_basics(script: Path, text: str) -> list[Finding]:
+def is_install_script(script: Path, ruleset: Ruleset) -> bool:
+    if script.name in ruleset.install_script_names:
+        return True
+    if ruleset.enabled("sealosInstallScripts") or ruleset.enabled("helmDefaultValues") or ruleset.enabled("sealosPackageValues"):
+        return "install" in script.name or "entrypoint" in script.name
+    return False
+
+
+def check_install_script_basics(script: Path, text: str, ruleset: Ruleset) -> list[Finding]:
     findings: list[Finding] = []
     if "helm upgrade" not in text and "helm_default_values" not in text:
         return findings
-    if "/root/.sealos/cloud/scripts/tools.sh" not in text:
+    if ruleset.enabled("sealosInstallScripts") and "/root/.sealos/cloud/scripts/tools.sh" not in text:
         findings.append(Finding("WARN", "TOOLS_SH_NOT_SOURCED", script, "chart install script should source /root/.sealos/cloud/scripts/tools.sh"))
-    if "ensure_global_values_ready_for_component" not in text:
+    if ruleset.enabled("sealosInstallScripts") and "ensure_global_values_ready_for_component" not in text:
         findings.append(Finding("WARN", "GLOBAL_VALUES_NOT_ENSURED", script, "chart install script should call ensure_global_values_ready_for_component"))
     if re.search(r"\bcp\s+(-[A-Za-z]+\s+)?[^#\n]*\btemplates/", text):
         findings.append(Finding("WARN", "INSTALL_MUTATES_TEMPLATES", script, "avoid copying files into chart templates during install"))

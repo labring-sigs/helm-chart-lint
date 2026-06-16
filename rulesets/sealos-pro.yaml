@@ -1,7 +1,17 @@
 # Ruleset for Sealos Pro style Helm chart checks.
 #
-# The MVP parser intentionally supports only simple YAML lists and strings.
+# The MVP parser intentionally supports only top-level scalar values and lists.
 # Keep patterns quoted and one item per line.
+
+enabledRules:
+  - "sealosPackageValues"
+  - "sealosInstallScripts"
+  - "helmDefaultValues"
+  - "strictHelpers"
+  - "valuesSchema"
+
+hardcodedNamespaceSeverity: "ERROR"
+scalarImageSeverity: "ERROR"
 
 strictCharts:
   - "sealos-oss/*/charts/*"
