@@ -1,5 +1,7 @@
 # Helm Chart Lint
 
+[中文](README.zh-CN.md)
+
 `helm-chart-lint` is a small Helm chart checker with explicit rulesets. The default ruleset is `rulesets/helm-generic.yaml`; the bundled Sealos Pro ruleset adds stricter checks for the Sealos install package style.
 
 ## Quick Start
@@ -34,6 +36,23 @@ You can skip Helm execution when you only want static checks:
 ```bash
 python3 scripts/check-helm-charts.py check --root <repo> --no-helm
 ```
+
+## Codex Skill
+
+The repository also includes a Codex skill at `skills/helm-chart-review`. Install it by copying the skill directory into your Codex skills directory:
+
+```bash
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
+cp -R skills/helm-chart-review "${CODEX_HOME:-$HOME/.codex}/skills/"
+```
+
+Restart Codex or refresh skills if your Codex surface requires it. Then ask Codex to use the skill:
+
+```text
+$helm-chart-review Review the Helm charts in <repo>
+```
+
+The skill runs the bundled checker first, uses `rulesets/helm-generic.yaml` by default, and can be pointed at project rulesets such as `rulesets/sealos-pro.yaml` when needed.
 
 ## What The MVP Checks
 
