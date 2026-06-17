@@ -4,6 +4,15 @@
 # Keep patterns quoted and one item per line.
 
 enabledRules:
+  - "chartMetadata"
+  - "chartFiles"
+  - "standardLabels"
+  - "hardcodedNamespaces"
+  - "templateSafety"
+  - "imageValues"
+  - "secretScan"
+  - "installTemplateMutation"
+  - "helmRender"
   - "sealosPackageValues"
   - "sealosInstallScripts"
   - "helmDefaultValues"

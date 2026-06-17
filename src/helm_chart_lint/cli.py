@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import fnmatch
+import importlib.resources
 import json
 import os
 import re
@@ -14,6 +15,18 @@ from typing import Iterable
 
 
 SEVERITY_ORDER = {"INFO": 0, "WARN": 1, "ERROR": 2}
+DEFAULT_RULESET_NAME = "helm-generic.yaml"
+GENERIC_ENABLED_RULES = {
+    "chartMetadata",
+    "chartFiles",
+    "standardLabels",
+    "hardcodedNamespaces",
+    "templateSafety",
+    "imageValues",
+    "secretScan",
+    "installTemplateMutation",
+    "helmRender",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -98,19 +111,24 @@ def check(args: argparse.Namespace) -> int:
         findings.append(Finding("WARN", "NO_CHARTS", root, "no Helm charts found"))
 
     helm_path = shutil.which("helm")
-    if not helm_path and not args.no_helm:
+    should_run_helm = ruleset.enabled("helmRender") and not args.no_helm
+    if not helm_path and should_run_helm:
         findings.append(Finding("WARN", "HELM_NOT_FOUND", root, "helm executable not found; skipped helm lint/template"))
 
     helm_calls = collect_helm_default_values_calls(root, ruleset, findings)
     calls_by_source = {normalize_rel_path(call.source_file) for call in helm_calls}
 
     for chart in charts:
-        findings.extend(check_chart_metadata(chart))
-        findings.extend(check_chart_files(chart, ruleset))
-        findings.extend(check_chart_helpers(chart, ruleset))
-        findings.extend(check_chart_templates(chart, ruleset))
+        if ruleset.enabled("chartMetadata"):
+            findings.extend(check_chart_metadata(chart))
+        if has_chart_file_rules(ruleset):
+            findings.extend(check_chart_files(chart, ruleset))
+        if ruleset.enabled("standardLabels") or ruleset.enabled("strictHelpers"):
+            findings.extend(check_chart_helpers(chart, ruleset))
+        if has_template_rules(ruleset):
+            findings.extend(check_chart_templates(chart, ruleset))
         findings.extend(check_chart_values_integration(chart, ruleset, calls_by_source))
-        if helm_path and not args.no_helm:
+        if helm_path and should_run_helm:
             findings.extend(run_helm_checks(chart, helm_path))
 
     if ruleset.enabled("helmDefaultValues"):
@@ -126,12 +144,31 @@ def check(args: argparse.Namespace) -> int:
 
 
 def default_ruleset() -> Ruleset:
+    path = default_ruleset_path()
+    if path.is_file():
+        return load_ruleset(path)
+    try:
+        text = (
+            importlib.resources.files("helm_chart_lint")
+            .joinpath("rulesets", DEFAULT_RULESET_NAME)
+            .read_text(encoding="utf-8")
+        )
+    except FileNotFoundError:
+        return fallback_generic_ruleset()
+    return ruleset_from_data(parse_simple_yaml(text))
+
+
+def default_ruleset_path() -> Path:
+    return Path(__file__).resolve().parents[2] / "rulesets" / DEFAULT_RULESET_NAME
+
+
+def fallback_generic_ruleset() -> Ruleset:
     return Ruleset(
         strict_charts=[],
         vendored_charts=[],
         allowed_hardcoded_namespaces={"kube-system"},
         install_script_names=set(),
-        enabled_rules=set(),
+        enabled_rules=set(GENERIC_ENABLED_RULES),
         hardcoded_namespace_severity="WARN",
         scalar_image_severity="WARN",
     )
@@ -141,6 +178,10 @@ def load_ruleset(path: Path) -> Ruleset:
     if not path.is_file():
         raise SystemExit(f"ruleset not found: {path}")
     data = parse_simple_yaml(path.read_text(encoding="utf-8"))
+    return ruleset_from_data(data)
+
+
+def ruleset_from_data(data: dict[str, object]) -> Ruleset:
     return Ruleset(
         strict_charts=list(data.get("strictCharts", [])),
         vendored_charts=list(data.get("vendoredCharts", [])),
@@ -267,6 +308,15 @@ def check_chart_files(chart: Chart, ruleset: Ruleset) -> list[Finding]:
     return findings
 
 
+def has_chart_file_rules(ruleset: Ruleset) -> bool:
+    return (
+        ruleset.enabled("chartFiles")
+        or ruleset.enabled("sealosPackageValues")
+        or ruleset.enabled("strictHelpers")
+        or ruleset.enabled("valuesSchema")
+    )
+
+
 def check_chart_helpers(chart: Chart, ruleset: Ruleset) -> list[Finding]:
     helpers = chart.path / "templates" / "_helpers.tpl"
     if not helpers.is_file():
@@ -280,7 +330,7 @@ def check_chart_helpers(chart: Chart, ruleset: Ruleset) -> list[Finding]:
         for suffix in required_suffixes:
             if not any(f'define "{prefix}.{suffix}"' in text for prefix in helper_prefixes):
                 findings.append(Finding("ERROR", "HELPER_MISSING", helpers, f"missing helper definition for *.{suffix}"))
-    if "app.kubernetes.io/name" not in text or "app.kubernetes.io/instance" not in text:
+    if ruleset.enabled("standardLabels") and ("app.kubernetes.io/name" not in text or "app.kubernetes.io/instance" not in text):
         severity = "WARN"
         if chart.strict and ruleset.enabled("strictHelpers") and not chart.vendored:
             severity = "ERROR"
@@ -320,8 +370,20 @@ def check_chart_templates(chart: Chart, ruleset: Ruleset) -> list[Finding]:
         if not file_path.is_file():
             continue
         text = file_path.read_text(encoding="utf-8", errors="replace")
-        findings.extend(check_values_text(chart, file_path, text))
+        findings.extend(check_values_text(chart, file_path, text, ruleset))
     return findings
+
+
+def has_template_rules(ruleset: Ruleset) -> bool:
+    return any(
+        ruleset.enabled(rule)
+        for rule in [
+            "hardcodedNamespaces",
+            "templateSafety",
+            "imageValues",
+            "secretScan",
+        ]
+    )
 
 
 def is_inside_nested_chart(chart_root: Path, file_path: Path) -> bool:
@@ -341,43 +403,43 @@ def check_template_text(chart: Chart, path: Path, text: str, ruleset: Ruleset) -
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
         namespace_match = re.match(r"namespace:\s*([A-Za-z0-9._-]+)\s*$", stripped)
-        if namespace_match:
+        if ruleset.enabled("hardcodedNamespaces") and namespace_match:
             namespace = namespace_match.group(1)
             if namespace not in ruleset.allowed_hardcoded_namespaces:
                 severity = "WARN" if chart.vendored else ruleset.hardcoded_namespace_severity
                 findings.append(Finding(severity, "HARDCODED_NAMESPACE", path, f"avoid hard-coded namespace '{namespace}' in chart templates", idx))
         if re.search(r"capabilities:\s*$", stripped):
             continue
-        if is_capability_add_all(lines, idx):
+        if ruleset.enabled("templateSafety") and is_capability_add_all(lines, idx):
             findings.append(Finding("WARN", "BROAD_CAPABILITIES", path, "avoid adding Linux capability ALL by default", idx))
-        if re.match(r"privileged:\s*true\b", stripped):
+        if ruleset.enabled("templateSafety") and re.match(r"privileged:\s*true\b", stripped):
             findings.append(Finding("WARN", "PRIVILEGED_TRUE", path, "privileged: true must be gated and documented", idx))
-        if re.match(r"hostNetwork:\s*true\b", stripped):
+        if ruleset.enabled("templateSafety") and re.match(r"hostNetwork:\s*true\b", stripped):
             findings.append(Finding("WARN", "HOST_NETWORK_TRUE", path, "hostNetwork: true must be gated and documented", idx))
-        if re.match(r"path:\s*/", stripped) and nearby_contains(lines, idx, "hostPath", window=4):
+        if ruleset.enabled("templateSafety") and re.match(r"path:\s*/", stripped) and nearby_contains(lines, idx, "hostPath", window=4):
             findings.append(Finding("WARN", "HOST_PATH", path, "hostPath usage must be gated and documented", idx))
-        if re.search(r"image:\s*{{\s*\.Values\.image\s*}}", stripped):
+        if ruleset.enabled("imageValues") and re.search(r"image:\s*{{\s*\.Values\.image\s*}}", stripped):
             severity = "WARN" if chart.vendored else ruleset.scalar_image_severity
             findings.append(Finding(severity, "SCALAR_IMAGE_VALUE", path, "prefer structured image values over .Values.image scalar", idx))
-        if looks_like_secret_line(stripped):
+        if ruleset.enabled("secretScan") and looks_like_secret_line(stripped):
             findings.append(Finding("WARN", "POSSIBLE_SECRET", path, "possible secret material committed in chart file", idx))
     return findings
 
 
-def check_values_text(chart: Chart, path: Path, text: str) -> list[Finding]:
+def check_values_text(chart: Chart, path: Path, text: str, ruleset: Ruleset) -> list[Finding]:
     findings: list[Finding] = []
     lines = text.splitlines()
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if is_capability_add_all(lines, idx):
+        if ruleset.enabled("templateSafety") and is_capability_add_all(lines, idx):
             findings.append(Finding("WARN", "BROAD_CAPABILITIES", path, "avoid adding Linux capability ALL by default", idx))
-        if re.match(r"privileged:\s*true\b", stripped):
+        if ruleset.enabled("templateSafety") and re.match(r"privileged:\s*true\b", stripped):
             findings.append(Finding("WARN", "PRIVILEGED_TRUE", path, "privileged: true must be gated and documented", idx))
-        if re.match(r"hostNetwork:\s*true\b", stripped):
+        if ruleset.enabled("templateSafety") and re.match(r"hostNetwork:\s*true\b", stripped):
             findings.append(Finding("WARN", "HOST_NETWORK_TRUE", path, "hostNetwork: true must be gated and documented", idx))
-        if re.match(r"path:\s*/", stripped) and nearby_contains(lines, idx, "hostPath", window=4):
+        if ruleset.enabled("templateSafety") and re.match(r"path:\s*/", stripped) and nearby_contains(lines, idx, "hostPath", window=4):
             findings.append(Finding("WARN", "HOST_PATH", path, "hostPath usage must be gated and documented", idx))
-        if looks_like_secret_line(stripped):
+        if ruleset.enabled("secretScan") and looks_like_secret_line(stripped):
             findings.append(Finding("WARN", "POSSIBLE_SECRET", path, "possible secret material committed in chart file", idx))
     return findings
 
@@ -445,7 +507,12 @@ def collect_helm_default_values_calls(root: Path, ruleset: Ruleset, findings: li
 def is_install_script(script: Path, ruleset: Ruleset) -> bool:
     if script.name in ruleset.install_script_names:
         return True
-    if ruleset.enabled("sealosInstallScripts") or ruleset.enabled("helmDefaultValues") or ruleset.enabled("sealosPackageValues"):
+    if (
+        ruleset.enabled("installTemplateMutation")
+        or ruleset.enabled("sealosInstallScripts")
+        or ruleset.enabled("helmDefaultValues")
+        or ruleset.enabled("sealosPackageValues")
+    ):
         return "install" in script.name or "entrypoint" in script.name
     return False
 
@@ -458,7 +525,7 @@ def check_install_script_basics(script: Path, text: str, ruleset: Ruleset) -> li
         findings.append(Finding("WARN", "TOOLS_SH_NOT_SOURCED", script, "chart install script should source /root/.sealos/cloud/scripts/tools.sh"))
     if ruleset.enabled("sealosInstallScripts") and "ensure_global_values_ready_for_component" not in text:
         findings.append(Finding("WARN", "GLOBAL_VALUES_NOT_ENSURED", script, "chart install script should call ensure_global_values_ready_for_component"))
-    if re.search(r"\bcp\s+(-[A-Za-z]+\s+)?[^#\n]*\btemplates/", text):
+    if ruleset.enabled("installTemplateMutation") and re.search(r"\bcp\s+(-[A-Za-z]+\s+)?[^#\n]*\btemplates/", text):
         findings.append(Finding("WARN", "INSTALL_MUTATES_TEMPLATES", script, "avoid copying files into chart templates during install"))
     return findings
 

@@ -1,0 +1,21 @@
+# Generic Helm chart baseline.
+#
+# The MVP parser intentionally supports only top-level scalar values and lists.
+# Keep patterns quoted and one item per line.
+
+enabledRules:
+  - "chartMetadata"
+  - "chartFiles"
+  - "standardLabels"
+  - "hardcodedNamespaces"
+  - "templateSafety"
+  - "imageValues"
+  - "secretScan"
+  - "installTemplateMutation"
+  - "helmRender"
+
+hardcodedNamespaceSeverity: "WARN"
+scalarImageSeverity: "WARN"
+
+allowedHardcodedNamespaces:
+  - "kube-system"

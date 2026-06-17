@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "helm-chart-lint"
 version = "0.1.0"
-description = "Project-specific Helm chart style checker with Sealos Pro rules."
+description = "Helm chart style checker with generic and project-specific rulesets."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -19,3 +19,6 @@ helm-chart-lint = "helm_chart_lint.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+helm_chart_lint = ["rulesets/*.yaml"]
